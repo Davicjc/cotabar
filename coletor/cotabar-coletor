@@ -255,29 +255,64 @@ def versao_agy():
 
 
 def agy(home):
-    tok = ler_json(os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
-    t = (tok or {}).get("token") or {}
-    if not t.get("access_token"):
+    import json
+    import shutil
+
+    exe = os.path.join(home, ".local", "bin", "agy")
+    if not os.path.isfile(exe):
+        exe = shutil.which("agy")
+
+    if not exe:
         raise Ausente()
-    vence = ler_data(t.get("expiry"))
-    if vence and vence <= agora():
-        raise Falha("expired", "token expired — run agy once to renew it", False)
-    # Sem a versão no User-Agent o servidor só devolve o grupo Claude/GPT.
-    cab = {"Authorization": f"Bearer {t['access_token']}",
-           "User-Agent": f"antigravity/acp/{versao_agy()} (aidev_client; os_type=linux; "
-                         "proxy_client=antigravity/sdk)",
-           "Client-Metadata": "ideType=IDE_UNSPECIFIED,platform=PLATFORM_UNSPECIFIED,pluginType=GEMINI"}
-    ultimo = None
-    for host in AGY_HOSTS:
-        try:
-            dados = http_json(f"{host}/v1internal:retrieveUserQuotaSummary", cab, {})
-        except Falha as e:
-            ultimo = e
-            continue
-        js = janelas_agy(dados)
-        if js:
-            return {"plano": tok.get("auth_method"), "janelas": js}
-    raise ultimo or Falha("nolimits", "Antigravity reported no quota")
+
+    try:
+        r = subprocess.run(
+            [exe, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=home
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise Falha("cli", "Antigravity CLI unavailable")
+
+    if r.returncode != 0:
+        raise Falha("cli", "Antigravity usage failed")
+
+    try:
+        dados = json.loads(r.stdout)
+    except ValueError:
+        raise Falha("json", "Invalid Antigravity response")
+
+    if dados.get("status") != "SUCCESS":
+        raise Falha("cli", "Antigravity usage unsuccessful")
+
+    grupos = dados.get("command", {}).get("data", {}).get("groups", [])
+
+    normalizado = {"groups": []}
+
+    for g in grupos:
+        grupo = {
+            "displayName": g.get("name", "Models"),
+            "buckets": []
+        }
+
+        for b in g.get("buckets", []):
+            grupo["buckets"].append({
+                "bucketId": b.get("id"),
+                "window": b.get("window"),
+                "remainingFraction": b.get("remaining_fraction"),
+                "resetTime": b.get("reset_time")
+            })
+
+        normalizado["groups"].append(grupo)
+
+    js = janelas_agy(normalizado)
+
+    if not js:
+        raise Falha("nolimits", "Antigravity reported no quota")
+
+    return {"janelas": js}
 
 
 def janelas_agy(d):

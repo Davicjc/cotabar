@@ -156,19 +156,118 @@ def ler_json(caminho):
 
 # ---------------------------------------------------------------- provedores
 
+def renovar_claude(home):
+    import json
+    import shutil
+    import time
+    import fcntl
+
+    exe = os.path.join(home, ".local", "bin", "claude")
+
+    if not os.path.isfile(exe):
+        exe = shutil.which("claude")
+
+    if not exe:
+        return False
+
+    cache = os.path.join(home, ".cache", "cotabar")
+
+    try:
+        os.makedirs(cache, exist_ok=True)
+
+        lock = os.path.join(cache, "claude-refresh.lock")
+
+        with open(lock, "a+") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            f.seek(0)
+
+            try:
+                ultima = float(f.read().strip() or 0)
+            except ValueError:
+                ultima = 0
+
+            if time.time() - ultima < 900:
+                return False
+
+            # Outra sessão pode ter renovado o token.
+            cred = ler_json(os.path.join(
+                home, ".claude", ".credentials.json"))
+            oauth = (cred or {}).get("claudeAiOauth") or {}
+            vence = ler_data(oauth.get("expiresAt"))
+
+            if oauth.get("accessToken") and vence and vence > agora():
+                return True
+
+            f.seek(0)
+            f.truncate()
+            f.write(str(time.time()))
+            f.flush()
+
+            r = subprocess.run(
+                [exe, "-p", "/usage",
+                 "--output-format", "json",
+                 "--no-session-persistence"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=home
+            )
+
+            if r.returncode != 0:
+                return False
+
+            dados = json.loads(r.stdout)
+
+            return (
+                not dados.get("is_error", True)
+                and dados.get("local_command") == "usage"
+                and dados.get("num_turns") == 0
+            )
+
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def claude(home):
-    cred = ler_json(os.path.join(home, ".claude", ".credentials.json"))
+    caminho = os.path.join(home, ".claude", ".credentials.json")
+
+    cred = ler_json(caminho)
     oauth = (cred or {}).get("claudeAiOauth") or {}
     token = oauth.get("accessToken")
+
     if not token:
         raise Ausente()
-    # Nunca renovar aqui: o refresh troca o token e derrubaria o Claude Code aberto.
+
     vence = ler_data(oauth.get("expiresAt"))
+
     if vence and vence <= agora():
-        raise Falha("expired", "token expired — Claude Code renews it the next time you use it", False)
-    dados = http_json("https://api.anthropic.com/api/oauth/usage", {
-        "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})
-    return {"plano": oauth.get("subscriptionType"), "janelas": janelas_claude(dados)}
+        renovar_claude(home)
+
+        cred = ler_json(caminho)
+        oauth = (cred or {}).get("claudeAiOauth") or {}
+        token = oauth.get("accessToken")
+        vence = ler_data(oauth.get("expiresAt"))
+
+        if not token or (vence and vence <= agora()):
+            raise Falha(
+                "expired",
+                "Automatic Claude renewal unavailable",
+                False
+            )
+
+    dados = http_json(
+        "https://api.anthropic.com/api/oauth/usage",
+        {
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20"
+        }
+    )
+
+    return {
+        "plano": oauth.get("subscriptionType"),
+        "janelas": janelas_claude(dados)
+    }
 
 
 def janelas_claude(d):
